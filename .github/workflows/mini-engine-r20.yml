@@ -63,7 +63,15 @@ jobs:
           run(['cmake','-S',source,'-B',build,'-G','Visual Studio 18 2026','-A','x64']+[f'-D{k}={v}' for k,v in flags.items()], 'configure')
           cache=build/'CMakeCache.txt'
           shutil.copy2(cache,evidence/'CMakeCache.txt')
-          vals={k:v for k,v in re.findall(r'^([^:#\s][^:=]*):[^=]+=(.*)$',cache.read_text(encoding='utf-8',errors='replace'),re.M)}
+          vals={}
+          for line in cache.read_text(encoding='utf-8',errors='strict').splitlines():
+              match=re.fullmatch(r'([A-Za-z_][A-Za-z0-9_]*):([A-Z_]+)=(.*)',line)
+              if match:
+                  key,kind,value=match.groups()
+                  if key in vals: raise RuntimeError(f'Duplicate CMake cache key: {key}')
+                  vals[key]=value
+          if set(vals.get('GGML_AVAILABLE_BACKENDS','').split(';')) != {'ggml-cpu','ggml-vulkan'}:
+              raise RuntimeError('Unexpected configured backends: '+str(vals.get('GGML_AVAILABLE_BACKENDS')))
           for k,v in flags.items():
               if vals.get(k)!=v: raise RuntimeError(f'Unexpected CMake setting {k}: {vals.get(k)} != {v}')
           run(['cmake','--build',build,'--config','Release','--target','llama-server','--parallel','2'],'compile')
