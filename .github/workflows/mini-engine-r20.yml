@@ -1,0 +1,105 @@
+# Mini Engine R20: public build recipe only. No model weights or Workshop data.
+name: Mini Engine R20 - Windows Vulkan
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      VULKAN_VERSION: '1.4.357.0'
+      GIT_TERMINAL_PROMPT: '0'
+    steps:
+      - name: Install pinned Vulkan SDK on cloud runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force evidence | Out-Null
+          $installer = Join-Path $env:RUNNER_TEMP 'VulkanSDK-Installer.exe'
+          $url = "https://sdk.lunarg.com/sdk/download/$env:VULKAN_VERSION/windows/vulkansdk-windows-X64-$env:VULKAN_VERSION.exe"
+          curl.exe --fail --location --retry 2 -o $installer $url
+          if ($LASTEXITCODE -ne 0) { throw 'SDK download failed' }
+          $signature = Get-AuthenticodeSignature $installer
+          $signature | Format-List | Out-File evidence/sdk_signature.txt
+          Get-FileHash $installer -Algorithm SHA256 | Out-File evidence/sdk_sha256.txt
+          if ($signature.Status -ne 'Valid') { throw 'SDK installer signature is not valid' }
+          $proc = Start-Process -FilePath $installer -ArgumentList '--accept-licenses','--default-answer','--confirm-command','install' -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "SDK installer failed: $($proc.ExitCode)" }
+          $sdk = "C:\VulkanSDK\$env:VULKAN_VERSION"
+          foreach ($file in @('Bin/glslc.exe','Lib/vulkan-1.lib','Include/vulkan/vulkan.h','Include/spirv/unified1/spirv.hpp')) {
+            if (!(Test-Path (Join-Path $sdk $file))) { throw "Missing SDK component $file" }
+          }
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=$sdk"
+          Add-Content $env:GITHUB_PATH "$sdk\Bin"
+      - name: Compile and verify specialist engine
+        shell: python
+        run: |
+          import hashlib, json, pathlib, re, shutil, subprocess, os
+          root = pathlib.Path.cwd()
+          source = root / 'source'
+          build = root / 'build'
+          evidence = root / 'evidence'
+          package = root / 'Mini_Engine_R20_Windows'
+          evidence.mkdir(exist_ok=True)
+          commit = "1579b02545274244eb159d204218d8dfab37baf0"
+          flags = {'BUILD_SHARED_LIBS': 'ON', 'GGML_BACKEND_DL': 'OFF', 'GGML_CPU': 'ON', 'GGML_CPU_ALL_VARIANTS': 'OFF', 'GGML_NATIVE': 'OFF', 'GGML_SSE42': 'ON', 'GGML_AVX': 'ON', 'GGML_AVX2': 'ON', 'GGML_BMI2': 'ON', 'GGML_FMA': 'ON', 'GGML_F16C': 'ON', 'GGML_AVX512': 'OFF', 'GGML_AVX_VNNI': 'OFF', 'GGML_AMX_TILE': 'OFF', 'GGML_AMX_INT8': 'OFF', 'GGML_CPU_REPACK': 'OFF', 'GGML_VULKAN': 'ON', 'GGML_CUDA': 'OFF', 'GGML_HIP': 'OFF', 'GGML_SYCL': 'OFF', 'GGML_OPENCL': 'OFF', 'GGML_OPENVINO': 'OFF', 'GGML_METAL': 'OFF', 'GGML_RPC': 'OFF', 'GGML_WEBGPU': 'OFF', 'GGML_BLAS': 'OFF', 'GGML_BUILD_TESTS': 'OFF', 'GGML_BUILD_EXAMPLES': 'OFF', 'GGML_CCACHE': 'OFF', 'LLAMA_BUILD_COMMON': 'ON', 'LLAMA_BUILD_SERVER': 'ON', 'LLAMA_BUILD_TOOLS': 'ON', 'LLAMA_BUILD_APP': 'OFF', 'LLAMA_BUILD_EXAMPLES': 'OFF', 'LLAMA_BUILD_TESTS': 'OFF', 'LLAMA_BUILD_UI': 'OFF', 'LLAMA_USE_PREBUILT_UI': 'OFF', 'LLAMA_CONNECT': 'OFF', 'LLAMA_OPENSSL': 'OFF', 'LLAMA_LLGUIDANCE': 'OFF', 'LLAMA_BUILD_NUMBER': '12977', 'LLAMA_BUILD_COMMIT': '1579b025'}
+
+          def run(args, name, capture=False):
+              print('Running:', subprocess.list2cmdline([str(x) for x in args]), flush=True)
+              log = evidence / (name + '.txt')
+              with log.open('wb') as out:
+                  proc = subprocess.run([str(x) for x in args], stdout=out, stderr=subprocess.STDOUT, check=False)
+              if proc.returncode:
+                  print(log.read_text(encoding='utf-8',errors='replace')[-10000:])
+                  raise RuntimeError(f'{name} failed: {proc.returncode}')
+              if capture:
+                  return log.read_text(encoding='utf-8',errors='replace')
+
+          run(['git','-c','core.autocrlf=false','clone','--depth','1','--branch','b12977','https://github.com/ggml-org/llama.cpp.git',source], 'clone')
+          actual = run(['git','-C',source,'rev-parse','HEAD'],'source_commit',True).strip()
+          if actual != commit: raise RuntimeError('Source identity mismatch')
+          run(['cmake','-S',source,'-B',build,'-G','Visual Studio 17 2022','-A','x64']+[f'-D{k}={v}' for k,v in flags.items()], 'configure')
+          cache=build/'CMakeCache.txt'
+          shutil.copy2(cache,evidence/'CMakeCache.txt')
+          vals={k:v for k,v in re.findall(r'^([^:#\s][^:=]*):[^=]+=(.*)$',cache.read_text(encoding='utf-8',errors='replace'),re.M)}
+          for k,v in flags.items():
+              if vals.get(k)!=v: raise RuntimeError(f'Unexpected CMake setting {k}: {vals.get(k)} != {v}')
+          run(['cmake','--build',build,'--config','Release','--target','llama-server','--parallel','2'],'compile')
+          hits=list(build.rglob('llama-server.exe'))
+          if len(hits)!=1: raise RuntimeError(f'Expected one server executable, found {len(hits)}')
+          server=hits[0]
+          package.mkdir()
+          for p in server.parent.iterdir():
+              if p.is_file() and (p.suffix.lower()=='.dll' or p.name=='llama-server.exe'):
+                  shutil.copy2(p,package/p.name)
+          shutil.copy2(source/'LICENSE',package/'LICENSE')
+          if (source/'licenses').is_dir(): shutil.copytree(source/'licenses',package/'licenses')
+          # Execute the packaged binary, not the build-tree binary.
+          version=run([package/'llama-server.exe','--version'],'version',True)
+          if '12977' not in version or commit[:8] not in version: raise RuntimeError('Binary identity mismatch')
+          helptext=run([package/'llama-server.exe','--help'],'help',True)
+          for opt in ('--cache-prompt','--cache-type-k','--cache-type-v','--flash-attn','--ctx-size','--parallel','--no-repack'):
+              if opt not in helptext: raise RuntimeError('Required option absent: '+opt)
+          manifest={'source_commit':commit,'source_tag':'b12977','vulkan_sdk':'1.4.357.0','build_flags':flags,'status':'COMPILED_AND_CLI_PROBED_NOT_GPU_OR_INFERENCE_TESTED','files':[]}
+          for p in sorted(package.rglob('*')):
+              if p.is_file(): manifest['files'].append({'path':p.relative_to(package).as_posix(),'bytes':p.stat().st_size,'sha256':hashlib.sha256(p.read_bytes()).hexdigest()})
+          (package/'BUILD_MANIFEST.json').write_text(json.dumps(manifest,indent=2),encoding='utf-8')
+          shutil.copy2(package/'BUILD_MANIFEST.json',evidence/'BUILD_MANIFEST.json')
+          print('Package compiled and CLI checked; local GPU and inference are untested.')
+      - name: Upload verified candidate runtime
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: Mini_Engine_R20_Windows
+          path: Mini_Engine_R20_Windows/
+          if-no-files-found: error
+          retention-days: 3
+      - name: Upload build evidence even if compilation fails
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: Mini_Engine_R20_Evidence
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 3
