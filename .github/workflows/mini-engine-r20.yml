@@ -60,7 +60,7 @@ jobs:
           run(['git','-c','core.autocrlf=false','clone','--depth','1','--branch','b12977','https://github.com/ggml-org/llama.cpp.git',source], 'clone')
           actual = run(['git','-C',source,'rev-parse','HEAD'],'source_commit',True).strip()
           if actual != commit: raise RuntimeError('Source identity mismatch')
-          run(['cmake','-S',source,'-B',build,'-G','Visual Studio 17 2022','-A','x64']+[f'-D{k}={v}' for k,v in flags.items()], 'configure')
+          run(['cmake','-S',source,'-B',build,'-G','Visual Studio 18 2026','-A','x64']+[f'-D{k}={v}' for k,v in flags.items()], 'configure')
           cache=build/'CMakeCache.txt'
           shutil.copy2(cache,evidence/'CMakeCache.txt')
           vals={k:v for k,v in re.findall(r'^([^:#\s][^:=]*):[^=]+=(.*)$',cache.read_text(encoding='utf-8',errors='replace'),re.M)}
